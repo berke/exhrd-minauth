@@ -1,7 +1,39 @@
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use std::convert::Infallible;
+use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use warp::{reject,Filter,Rejection,Reply};
 use warp::http::{header,Uri,StatusCode,Response};
+use rand::Rng;
+
+#[derive(Debug,Serialize,Deserialize)]
+pub struct UserDB {
+    users:HashMap<String,AuthInfo>
+}
+
+impl UserDB {
+    pub fn new()->Self {
+        Self{ users:HashMap::new() }
+    }
+
+    pub fn verify(&self,user:&str,pw:&str)->bool {
+        if let Some(AuthInfo{ hash }) = self.users.get(user) {
+            argon2::verify_encoded(hash,pw.as_bytes()).unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
+    pub fn insert(&mut self,user:&str,hash:&str) {
+        self.users.insert(user.to_string(),AuthInfo{ hash:hash.to_string() });
+    }
+}
+
+#[derive(Debug,Serialize,Deserialize)]
+struct AuthInfo {
+    hash:String
+}
 
 #[derive(Debug)]
 struct Unauthorized;
@@ -34,21 +66,71 @@ fn login_html(uri:&str)->String {
             uri)
 }
 
+pub struct Sessions {
+    active:HashMap<String,String>
+}
+
+impl Sessions {
+    pub fn new()->Self {
+        Self{ active:HashMap::new() }
+    }
+
+    fn random_id(&mut self)->String {
+        // XXX
+        let mut rng = rand::thread_rng();
+        let x = rng.gen::<u64>();
+        format!("{:016X}",x)
+    }
+
+    pub fn open(&mut self,user:&str)->String {
+        let id = self.random_id();
+        self.active.insert(id.clone(),user.to_string());
+        id
+    }
+
+    pub fn verify(&self,id:&str)->bool {
+        if let Some(x) = self.active.get(id) {
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn close(&mut self,id:&str) {
+        self.active.remove(id);
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    let mut user_db = UserDB::new();
+    user_db.insert("root","$argon2i$v=19$m=16,t=2,p=1$UnNraTlUZGlFSldtd0RNcw$scsOFk+DK+fdWGkvnxr3Ng");
+    let user_db = Arc::new(Mutex::new(user_db));
+    let user_db = warp::any().map(move || Arc::clone(&user_db));
+
+    let mut sessions = Sessions::new();
+    let sessions = Arc::new(Mutex::new(sessions));
+    let sessions = warp::any().map(move || Arc::clone(&sessions));
+
     // GET /hello/warp => 200 OK with body "Hello, warp!"
     let verify =
         warp::path!("verify")
         .and(warp::header("X-Original-URI"))
         .and(warp::cookie::optional("X-Token"))
-        .and_then(|original_uri:String,token:Option<String>|
+        .and(sessions.clone())
+        .and_then(|
+                  original_uri:String,
+                  token:Option<String>,
+                  sessions:Arc<Mutex<Sessions>>|
         //.map(|header:String,token:String|
              async move {
                  println!("Got VERIFY request for {}",original_uri);
+                 let sessions = sessions.lock().await;
                  let ok =
-                     match token {
-                         Some(t) => t == "foobar",
-                         _ => false
+                     if let Some(t) = token {
+                         sessions.verify(&t)
+                     } else {
+                         false
                      };
                  if ok {
                      Ok("WELCOME")
@@ -82,16 +164,19 @@ async fn main() {
     let authenticate =
         warp::path!("authenticate")
         .and(warp::body::form())
+        .and(user_db.clone())
+        .and(sessions.clone())
         .and_then(
-            |r:AuthenticateRequest| async move {
+            |r:AuthenticateRequest,
+            user_db:Arc<Mutex<UserDB>>,
+            sessions:Arc<Mutex<Sessions>>|
+            async move {
                 println!("AUTHENTICATE");
-                let outcome =
-                    if r.user == r.password {
-                        true
-                    } else {
-                        false
-                    };
+                let user_db = user_db.lock().await;
+                let outcome = user_db.verify(&r.user,&r.password);
                 if outcome {
+                    let mut sessions = sessions.lock().await;
+                    let sid = sessions.open(&r.user);
                     println!("Redirecting to {}...",r.uri);
                     if let Ok(uri) = r.uri.parse::<Uri>() {
                         let resp = Response::builder()
@@ -101,10 +186,9 @@ async fn main() {
                                 r.uri)
                             .header(
                                 header::SET_COOKIE,
-                                "X-Token=foobar; path=/")
+                                format!("X-Token={}; path=/",sid))
                             .body("Whatever");
                         Ok(resp)
-                            // warp::redirect(uri))
                     } else {
                         Err(reject::custom(Unauthorized))
                     }
