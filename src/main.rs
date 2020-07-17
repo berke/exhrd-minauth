@@ -105,8 +105,11 @@ impl UserDB {
 
     pub fn verify(&self,user:&str,pw:&str)->bool {
         if let Some(AuthInfo{ hash }) = self.users.get(user) {
-            argon2::verify_encoded(hash,pw.as_bytes()).unwrap_or(false)
-        } else {
+            match argon2::verify_encoded(hash,pw.as_bytes()) {
+		Ok(x) => x,
+		Err(_) => htpasswd_verify::Hash::parse(hash).check(pw)
+	    }
+	} else {
             false
         }
     }
