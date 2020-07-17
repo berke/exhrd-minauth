@@ -207,8 +207,13 @@ fn create_html()->String {
 	.to_string()
 }
 
+pub struct Session {
+    user:String,
+    t0:SystemTime
+}
+
 pub struct Sessions {
-    active:HashMap<String,SystemTime>
+    active:HashMap<String,Session>
 }
 
 impl Sessions {
@@ -218,27 +223,52 @@ impl Sessions {
         Self{ active:HashMap::new() }
     }
 
-    pub fn open(&mut self,_user:&str)->String {
+    pub fn open(&mut self,user:&str)->String {
         let id = random_id();
-	let t = SystemTime::now();
-        self.active.insert(id.clone(),t);
+	let t0 = SystemTime::now();
+        let s = Session{ user:user.to_string(), t0 };
+        self.active.insert(id.clone(),s);
         id
     }
 
-    pub fn verify(&self,id:&str)->bool {
-        if let Some(t0) = self.active.get(id) {
-	    match SystemTime::now().duration_since(*t0) {
-		Ok(d) => d.as_secs_f64() < Self::MAX_AGE as f64,
-		Err(_) => false
+    pub fn verify(&mut self,id:&str)->Option<&mut Session> {
+        if let Some(s) = self.active.get_mut(id) {
+            let t = SystemTime::now();
+	    match t.duration_since(s.t0) {
+		Ok(d) => {
+                    if d.as_secs_f64() < Self::MAX_AGE as f64 {
+                        s.t0 = t;
+                        Some(s)
+                    } else {
+                        None
+                    }
+                },
+		Err(_) => None
 	    }
         } else {
-            false
+            None
         }
     }
 
     pub fn close(&mut self,id:&str) {
         self.active.remove(id);
     }
+}
+
+fn auth_response(user:String)->Response<String> {
+    warp::http::Response::builder()
+        //.status(StatusCode::FOUND)
+        // .header(
+        //     header::LOCATION,
+        //     uri.to_string())
+        .header(
+            header::HeaderName::from_bytes("x-forwarded-user".as_bytes()).unwrap(),
+            user)
+        // .header(
+        //     header::SET_COOKIE,
+        //     format!("X-Token={}; path=/; max-age={}",sid,Sessions::MAX_AGE))
+        .header("content-type","text/plain; charset=utf-8")
+        .body("PROCEED".to_string()).unwrap()
 }
 
 #[tokio::main]
@@ -267,10 +297,10 @@ async fn main() {
 		  sessions:Arc<Mutex<Sessions>>|
              async move {
                  println!("Got VERIFY request for {}",original_uri);
-                 let sessions = sessions.lock().await;
+                 let mut sessions = sessions.lock().await;
 		 if let Some(t) = token {
-		     if sessions.verify(&t) {
-			 Ok("WELCOME")
+		     if let Some(s) = sessions.verify(&t) {
+                         Ok(auth_response(s.user.clone()))
 		     } else {
 			 Err(reject::custom(Unauthorized::Failed))
 		     }
@@ -307,7 +337,8 @@ async fn main() {
 						     println!("User: {}, password: {}",user,password);
 						     let user_db = user_db.lock().await;
 						     if user_db.get().verify(user,password) {
-							 Ok("HELLO")
+							 //Ok("HELLO")
+                                                         Ok(auth_response(user.to_string()))
 						     } else {
 							 Err(reject::custom(Unauthorized::Failed))
 						     }
