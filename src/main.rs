@@ -12,6 +12,13 @@ pub struct UserDB {
     users:HashMap<String,AuthInfo>
 }
 
+fn random_id()->String {
+    // XXX
+    let mut rng = rand::thread_rng();
+    let x = rng.gen::<u64>();
+    format!("{:016X}",x)
+}
+
 impl UserDB {
     pub fn new()->Self {
         Self{ users:HashMap::new() }
@@ -25,8 +32,16 @@ impl UserDB {
         }
     }
 
-    pub fn insert(&mut self,user:&str,hash:&str) {
+    pub fn insert_hash(&mut self,user:&str,hash:&str) {
         self.users.insert(user.to_string(),AuthInfo{ hash:hash.to_string() });
+    }
+
+    pub fn update(&mut self,user:&str,pw:&str)->Result<(),argon2::Error> {
+	let config = argon2::Config::default();
+	let salt = format!("{}|{}",user,random_id());
+	let hash = argon2::hash_encoded(pw.as_bytes(),salt.as_bytes(),&config)?;
+        self.users.insert(user.to_string(),AuthInfo{ hash:hash.to_string() });
+	Ok(())
     }
 }
 
@@ -36,7 +51,11 @@ struct AuthInfo {
 }
 
 #[derive(Debug)]
-struct Unauthorized;
+enum Unauthorized {
+    Login,
+    Failed,
+    Error(&'static str)
+}
 
 impl reject::Reject for Unauthorized { }
 
@@ -53,17 +72,44 @@ fn login_html(uri:&str)->String {
 <h1>Authentication required</h1>
 <p>
 <form action="/signin/authenticate" method="post">
-  <label for="user">User</label>
-  <input type="text" name="user">
-  <label for="password">Password</label>
-  <input type="password" name="password">
-  <input type="submit" value="Send">
+<ul>
+  <li><label for="user">User</label><input type="text" name="user">
+  <li><label for="password">Password</label> <input type="password" name="password">
+  <li><input type="submit" value="Send">
   <input type="hidden" name="uri" value="{}">
+</ul>
+<p>
+<a href="/signin/change">Change your password</a>
 </form>
 </body>
 </html>
 "#,
-            uri)
+	    uri) // ENCODE
+}
+
+fn change_html()->String {
+    r#"
+<?xml version="1.0"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">
+<head>
+<title>E×H R&amp;D</title>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>
+</head>
+<body>
+<h1>Change password</h1>
+<p>
+<form action="/signin/change_password" method="post">
+<ul>
+  <li><label for="user">User</label> <input type="text" name="user">
+  <li><label for="current_password">Current password</label> <input type="password" name="current_password">
+  <li><label for="new_password1">New password</label> <input type="password" name="new_password1">
+  <li><label for="new_password2">Repeat new password</label> <input type="password" name="new_password2">
+  <li><input type="submit" value="Send">
+</form>
+</body>
+</html>
+"#.to_string()
 }
 
 // WWW-Authenticate: Basic realm="Partage"\r\n
@@ -77,15 +123,8 @@ impl Sessions {
         Self{ active:HashMap::new() }
     }
 
-    fn random_id(&mut self)->String {
-        // XXX
-        let mut rng = rand::thread_rng();
-        let x = rng.gen::<u64>();
-        format!("{:016X}",x)
-    }
-
     pub fn open(&mut self,user:&str)->String {
-        let id = self.random_id();
+        let id = random_id();
         self.active.insert(id.clone(),user.to_string());
         id
     }
@@ -106,7 +145,7 @@ impl Sessions {
 #[tokio::main]
 async fn main() {
     let mut user_db = UserDB::new();
-    user_db.insert("root","$argon2i$v=19$m=16,t=2,p=1$UnNraTlUZGlFSldtd0RNcw$scsOFk+DK+fdWGkvnxr3Ng");
+    user_db.insert_hash("root","$argon2i$v=19$m=16,t=2,p=1$UnNraTlUZGlFSldtd0RNcw$scsOFk+DK+fdWGkvnxr3Ng");
     let user_db = Arc::new(Mutex::new(user_db));
     let user_db = warp::any().map(move || Arc::clone(&user_db));
 
@@ -132,68 +171,65 @@ async fn main() {
              async move {
                  println!("Got VERIFY request for {}",original_uri);
                  let sessions = sessions.lock().await;
-                 let ok =
-                     if let Some(t) = token {
-                         sessions.verify(&t)
-                     } else {
-			 // No session, see if we have credentials
-			 println!("No session");
-			 match auth {
-			     None => {
-				 println!("No authorization");
-				 false
-			     },
-			     Some(au) => {
-				 println!("Got auth {}",au);
-				 let s : Vec<&str> = au.splitn(2,' ').collect();
-				 if s.len() == 2 {
-				     let scheme = s[0];
-				     println!("Scheme {}",scheme);
-				     if scheme == "Basic" {
-					 let u = s[1];
-					 match base64::decode(u) {
-					     Err(e) => {
-						 println!("Error decoding base64: {:?}",e);
-						 false
-					     },
-					     Ok(cr) => {
-						 if let Ok(cr) = String::from_utf8(cr) {
-						     println!("Credentials: {}",cr);
-						     let comps : Vec<&str> = cr.splitn(2,':').collect();
-						     if comps.len() != 2 {
-							 println!("Invalid number of components in credentials");
-							 false
-						     } else {
-							 let user = comps[0];
-							 let password = comps[1];
-							 println!("User: {}, password: {}",user,password);
-							 let user_db = user_db.lock().await;
-							 user_db.verify(user,password)
-						     }
+		 if let Some(t) = token {
+		     if sessions.verify(&t) {
+			 Ok("WELCOME")
+		     } else {
+			 Err(reject::custom(Unauthorized::Failed))
+		     }
+		 } else {
+		     // No session, see if we have credentials
+		     println!("No session");
+		     match auth {
+			 None => {
+			     println!("No authorization");
+			     Err(reject::custom(Unauthorized::Login))
+			 },
+			 Some(au) => {
+			     println!("Got auth {}",au);
+			     let s : Vec<&str> = au.splitn(2,' ').collect();
+			     if s.len() == 2 {
+				 let scheme = s[0];
+				 println!("Scheme {}",scheme);
+				 if scheme == "Basic" {
+				     let u = s[1];
+				     match base64::decode(u) {
+					 Err(e) => {
+					     println!("Error decoding base64: {:?}",e);
+					     Err(reject::custom(Unauthorized::Error("BASE64 DECODING")))
+					 },
+					 Ok(cr) => {
+					     if let Ok(cr) = String::from_utf8(cr) {
+						 println!("Credentials: {}",cr);
+						 let comps : Vec<&str> = cr.splitn(2,':').collect();
+						 if comps.len() != 2 {
+						     Err(reject::custom(Unauthorized::Error("CREDENTIAL COMPONENT COUNT")))
 						 } else {
-						     println!("Invalid UTF-8");
-						     false
+						     let user = comps[0];
+						     let password = comps[1];
+						     println!("User: {}, password: {}",user,password);
+						     let user_db = user_db.lock().await;
+						     if user_db.verify(user,password) {
+							 Ok("HELLO")
+						     } else {
+							 Err(reject::custom(Unauthorized::Failed))
+						     }
 						 }
+					     } else {
+						 Err(reject::custom(Unauthorized::Error("UTF-8 DECODING")))
 					     }
 					 }
-				     } else {
-					 println!("Unknown scheme {}",scheme);
-					 false
 				     }
 				 } else {
-				     println!("Invalid number of components {}",s.len());
-				     false
+				     Err(reject::custom(Unauthorized::Error("AUTHENTICATION SCHEME")))
 				 }
-				     
+			     } else {
+				 Err(reject::custom(Unauthorized::Error("AUTHENTICATION HEADER COMPONENT COUNT")))
 			     }
 			 }
-                     };
-                 if ok {
-                     Ok("WELCOME")
-                 } else {
-                     Err(reject::custom(Unauthorized))
-                 }
-             });
+		     }
+		 }
+	     });
 
     #[derive(Debug,Serialize,Deserialize)]
     struct LoginRequest {
@@ -208,6 +244,14 @@ async fn main() {
             warp::http::Response::builder()
                 .header("content-type","text/html; charset=utf-8")
                 .body(login_html(&r.uri))
+        });
+
+    let change =
+        warp::path!("change")
+        .map(|| {
+            warp::http::Response::builder()
+                .header("content-type","text/html; charset=utf-8")
+                .body(change_html())
         });
 
     #[derive(Debug,Serialize,Deserialize)]
@@ -227,7 +271,7 @@ async fn main() {
             user_db:Arc<Mutex<UserDB>>,
             sessions:Arc<Mutex<Sessions>>|
             async move {
-                println!("AUTHENTICATE");
+                println!("AUTHENTICATE user={} password={}",r.user,r.password);
                 let user_db = user_db.lock().await;
                 let outcome = user_db.verify(&r.user,&r.password);
                 if outcome {
@@ -246,20 +290,61 @@ async fn main() {
                             .body("Whatever");
                         Ok(resp)
                     } else {
-                        Err(reject::custom(Unauthorized))
+                        Err(reject::custom(Unauthorized::Error("INVALID REDIRECTION URI")))
                     }
                 } else {
-                    Err(reject::custom(Unauthorized))
+                    Err(reject::custom(Unauthorized::Failed))
                 }
             });
 
+    #[derive(Debug,Serialize,Deserialize)]
+    struct ChangePasswordRequest {
+        user:String,
+        current_password:String,
+        new_password1:String,
+        new_password2:String
+    }
+
+    let change_password =
+        warp::path!("change_password")
+        .and(warp::body::form())
+        .and(user_db.clone())
+        .and(sessions.clone())
+        .and_then(
+            |r:ChangePasswordRequest,
+	    user_db:Arc<Mutex<UserDB>>,
+	    sessions:Arc<Mutex<Sessions>>|
+	    async move {
+                println!("CHANGE PASSWORD");
+		if r.new_password1 != r.new_password2 {
+		    //Err(reject::custom(Unauthorized))
+		    println!("New passwords do not match");
+                    Err(reject::custom(Unauthorized::Error("MISMATCHED PASSWORDS")))
+		} else {
+		    let mut user_db = user_db.lock().await;
+		    let outcome = user_db.verify(&r.user,&r.current_password);
+		    println!("Password verification: {}",outcome);
+		    if outcome {
+			if let Ok(()) = user_db.update(&r.user,&r.new_password2) {
+			    Ok("YUPPI")
+			} else {
+			    println!("Error updating password");
+			    Err(reject::custom(Unauthorized::Error("INTERNAL ERROR")))
+			}
+		    } else {
+			println!("Invalid password");
+			Err(reject::custom(Unauthorized::Failed))
+		    }
+		}
+	    });
+
     let routes_get =
-        warp::get()
-        .and(login);
+	warp::get()
+	.and(login.or(change));
 
     let routes_post =
-        warp::post()
-        .and(authenticate);
+	warp::post()
+	.and(authenticate.or(change_password));
 
     let routes =
         verify
@@ -277,7 +362,7 @@ async fn main() {
 
 async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
     let realm = "partage";
-    if let Some(Unauthorized) = err.find() {
+    if let Some(Unauthorized::Login) = err.find() {
 	Ok(warp::http::Response::builder()
 	   .header("content-type","text/plain; charset=utf-8")
 	   .status(StatusCode::UNAUTHORIZED)
@@ -285,12 +370,25 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
 	       header::WWW_AUTHENTICATE,
 	       //header::HeaderName::from_static("WWW-Authenticate"),
 	       format!("Basic realm=\"{}\"",realm)) // XXX escape
-	   .body("UNAUTHORIZED")
+	   .header("content-type","text/plain; charset=utf-8")
+	   .body("PLEASE LOGIN".to_string())
+	   .unwrap())
+    } else if let Some(Unauthorized::Failed) = err.find() {
+	Ok(warp::http::Response::builder()
+	   .header("content-type","text/plain; charset=utf-8")
+	   .status(StatusCode::UNAUTHORIZED)
+	   .body("AUTHORIZATION FAILURE".to_string())
+	   .unwrap())
+    } else if let Some(Unauthorized::Error(msg)) = err.find() {
+	Ok(warp::http::Response::builder()
+	   .header("content-type","text/plain; charset=utf-8")
+	   .status(StatusCode::UNAUTHORIZED)
+	   .body(format!("AUTHORIZATION ERROR {}",msg).to_string())
 	   .unwrap())
     } else {
 	Ok(warp::http::Response::builder()
-	    .header("content-type","text/html; charset=utf-8")
-	    .body("UNAUTHORIZED2")
+	    .header("content-type","text/plain; charset=utf-8")
+	    .body("UNAUTHORIZED2".to_string())
 	    .unwrap())
 	// let code;
 	// let message;
