@@ -60,8 +60,7 @@ enum Unauthorized {
 impl reject::Reject for Unauthorized { }
 
 fn login_html(uri:&str)->String {
-    format!(r#"
-<?xml version="1.0"?>
+    format!(r#"<?xml version="1.0"?>
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">
 <head>
@@ -88,8 +87,7 @@ fn login_html(uri:&str)->String {
 }
 
 fn change_html()->String {
-    r#"
-<?xml version="1.0"?>
+    r#"<?xml version="1.0"?>
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">
 <head>
@@ -106,13 +104,12 @@ fn change_html()->String {
   <li><label for="new_password1">New password</label> <input type="password" name="new_password1">
   <li><label for="new_password2">Repeat new password</label> <input type="password" name="new_password2">
   <li><input type="submit" value="Send">
+</ul>
 </form>
 </body>
 </html>
 "#.to_string()
 }
-
-// WWW-Authenticate: Basic realm="Partage"\r\n
 
 pub struct Sessions {
     active:HashMap<String,String>
@@ -130,7 +127,7 @@ impl Sessions {
     }
 
     pub fn verify(&self,id:&str)->bool {
-        if let Some(x) = self.active.get(id) {
+        if let Some(_x) = self.active.get(id) {
             true
         } else {
             false
@@ -149,11 +146,10 @@ async fn main() {
     let user_db = Arc::new(Mutex::new(user_db));
     let user_db = warp::any().map(move || Arc::clone(&user_db));
 
-    let mut sessions = Sessions::new();
+    let sessions = Sessions::new();
     let sessions = Arc::new(Mutex::new(sessions));
     let sessions = warp::any().map(move || Arc::clone(&sessions));
 
-    // GET /hello/warp => 200 OK with body "Hello, warp!"
     let verify =
         warp::path!("verify")
         .and(warp::header("X-Original-URI"))
@@ -167,7 +163,6 @@ async fn main() {
 		  auth:Option<String>,
 		  user_db:Arc<Mutex<UserDB>>,
 		  sessions:Arc<Mutex<Sessions>>|
-        //.map(|header:String,token:String|
              async move {
                  println!("Got VERIFY request for {}",original_uri);
                  let sessions = sessions.lock().await;
@@ -283,11 +278,12 @@ async fn main() {
                             .status(StatusCode::FOUND)
                             .header(
                                 header::LOCATION,
-                                r.uri)
+                                uri.to_string())
                             .header(
                                 header::SET_COOKIE,
                                 format!("X-Token={}; path=/",sid))
-                            .body("Whatever");
+			    .header("content-type","text/plain; charset=utf-8")
+                            .body("PROCEED");
                         Ok(resp)
                     } else {
                         Err(reject::custom(Unauthorized::Error("INVALID REDIRECTION URI")))
@@ -313,11 +309,10 @@ async fn main() {
         .and_then(
             |r:ChangePasswordRequest,
 	    user_db:Arc<Mutex<UserDB>>,
-	    sessions:Arc<Mutex<Sessions>>|
+	    _sessions:Arc<Mutex<Sessions>>|
 	    async move {
                 println!("CHANGE PASSWORD");
 		if r.new_password1 != r.new_password2 {
-		    //Err(reject::custom(Unauthorized))
 		    println!("New passwords do not match");
                     Err(reject::custom(Unauthorized::Error("MISMATCHED PASSWORDS")))
 		} else {
@@ -368,8 +363,7 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
 	   .status(StatusCode::UNAUTHORIZED)
 	   .header(
 	       header::WWW_AUTHENTICATE,
-	       //header::HeaderName::from_static("WWW-Authenticate"),
-	       format!("Basic realm=\"{}\"",realm)) // XXX escape
+	       format!("Basic realm=\"{}\"",realm)) // XXX escape?
 	   .header("content-type","text/plain; charset=utf-8")
 	   .body("PLEASE LOGIN".to_string())
 	   .unwrap())
@@ -386,31 +380,27 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
 	   .body(format!("AUTHORIZATION ERROR {}",msg).to_string())
 	   .unwrap())
     } else {
+	let code;
+	let message;
+
+	if err.is_not_found() {
+	    code = StatusCode::NOT_FOUND;
+	    message = "NOT_FOUND";
+	} else if let Some(_) = err.find::<warp::reject::MethodNotAllowed>() {
+	    code = StatusCode::METHOD_NOT_ALLOWED;
+	    message = "METHOD_NOT_ALLOWED";
+	} else if let Some(_) = err.find::<warp::reject::MethodNotAllowed>() {
+	    code = StatusCode::METHOD_NOT_ALLOWED;
+	    message = "METHOD_NOT_ALLOWED";
+	} else {
+	    code = StatusCode::INTERNAL_SERVER_ERROR;
+	    message = "UNHANDLED_REJECTION";
+	}
+
 	Ok(warp::http::Response::builder()
-	    .header("content-type","text/plain; charset=utf-8")
-	    .body("UNAUTHORIZED2".to_string())
-	    .unwrap())
-	// let code;
-	// let message;
-
-	// if err.is_not_found() {
-	//     code = StatusCode::NOT_FOUND;
-	//     message = "NOT_FOUND";
-	// } else if let Some(_) = err.find::<warp::reject::MethodNotAllowed>() {
-	//     // We can handle a specific error, here METHOD_NOT_ALLOWED,
-	//     // and render it however we want
-	//     code = StatusCode::METHOD_NOT_ALLOWED;
-	//     message = "METHOD_NOT_ALLOWED";
-	// } else if let Some(_) = err.find::<warp::reject::MethodNotAllowed>() {
-	//     // We can handle a specific error, here METHOD_NOT_ALLOWED,
-	//     // and render it however we want
-	//     code = StatusCode::METHOD_NOT_ALLOWED;
-	//     message = "METHOD_NOT_ALLOWED";
-	// } else {
-	//     code = StatusCode::INTERNAL_SERVER_ERROR;
-	//     message = "UNHANDLED_REJECTION";
-	// }
-
-	// Ok(warp::reply::with_status(message,code))
+	   .header("content-type","text/plain; charset=utf-8")
+	   .status(code)
+	   .body(message.to_string())
+	   .unwrap())
     }
 }
