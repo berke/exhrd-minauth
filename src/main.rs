@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::error::Error;
+use std::time::SystemTime;
 use tokio::sync::Mutex;
 use std::convert::Infallible;
 use std::collections::HashMap;
@@ -114,7 +115,7 @@ impl UserDB {
         self.users.insert(user.to_string(),AuthInfo{ hash:hash.to_string() });
     }
 
-    pub fn update(&mut self,user:&str,pw:&str)->Result<(),argon2::Error> {
+    pub fn insert(&mut self,user:&str,pw:&str)->Result<(),argon2::Error> {
 	let config = argon2::Config::default();
 	let salt = format!("{}|{}",user,random_id());
 	let hash = argon2::hash_encoded(pw.as_bytes(),salt.as_bytes(),&config)?;
@@ -186,24 +187,47 @@ fn change_html()->String {
 	.to_string()
 }
 
+fn create_html()->String {
+    format!(r#"{}
+<h1>Create or update a user</h1>
+<p>
+<form action="/admin/create_user" method="post">
+<ul>
+  <li><label for="user">User</label> <input type="text" name="user">
+  <li><label for="new_password1">New password</label> <input type="password" name="new_password1">
+  <li><label for="new_password2">Repeat new password</label> <input type="password" name="new_password2">
+  <li><input type="submit" value="Send">
+</ul>
+</form>{}"#,
+	    HTML_HEADER,
+	    HTML_FOOTER)
+	.to_string()
+}
+
 pub struct Sessions {
-    active:HashMap<String,String>
+    active:HashMap<String,SystemTime>
 }
 
 impl Sessions {
+    pub const MAX_AGE : u64 = 8*3600;
+    
     pub fn new()->Self {
         Self{ active:HashMap::new() }
     }
 
-    pub fn open(&mut self,user:&str)->String {
+    pub fn open(&mut self,_user:&str)->String {
         let id = random_id();
-        self.active.insert(id.clone(),user.to_string());
+	let t = SystemTime::now();
+        self.active.insert(id.clone(),t);
         id
     }
 
     pub fn verify(&self,id:&str)->bool {
-        if let Some(_x) = self.active.get(id) {
-            true
+        if let Some(t0) = self.active.get(id) {
+	    match SystemTime::now().duration_since(*t0) {
+		Ok(d) => d.as_secs_f64() < Self::MAX_AGE as f64,
+		Err(_) => false
+	    }
         } else {
             false
         }
@@ -218,8 +242,6 @@ impl Sessions {
 async fn main() {
     let user_db_path = Path::new("user.db");
     let user_db : Manager<UserDB> = Manager::new(&user_db_path);
-    // user_db.get_mut().insert_hash("root","$argon2i$v=19$m=16,t=2,p=1$UnNraTlUZGlFSldtd0RNcw$scsOFk+DK+fdWGkvnxr3Ng");
-    // user_db.flush();
     let user_db = Arc::new(Mutex::new(user_db));
     let user_db = warp::any().map(move || Arc::clone(&user_db));
 
@@ -326,6 +348,14 @@ async fn main() {
                 .body(change_html())
         });
 
+    let create =
+        warp::path!("create")
+        .map(|| {
+            warp::http::Response::builder()
+                .header("content-type","text/html; charset=utf-8")
+                .body(create_html())
+        });
+
     #[derive(Debug,Serialize,Deserialize)]
     struct AuthenticateRequest {
         user:String,
@@ -358,7 +388,7 @@ async fn main() {
                                 uri.to_string())
                             .header(
                                 header::SET_COOKIE,
-                                format!("X-Token={}; path=/",sid))
+                                format!("X-Token={}; path=/; max-age={}",sid,Sessions::MAX_AGE))
 			    .header("content-type","text/plain; charset=utf-8")
                             .body("PROCEED");
                         Ok(resp)
@@ -369,6 +399,39 @@ async fn main() {
                     Err(reject::custom(Unauthorized::Failed))
                 }
             });
+
+    #[derive(Debug,Serialize,Deserialize)]
+    struct CreateUserRequest {
+        user:String,
+        new_password1:String,
+        new_password2:String
+    }
+
+    let create_user =
+        warp::path!("create_user")
+        .and(warp::body::form())
+        .and(user_db.clone())
+        .and(sessions.clone())
+        .and_then(
+            |r:CreateUserRequest,
+	    user_db:Arc<Mutex<Manager<UserDB>>>,
+	    _sessions:Arc<Mutex<Sessions>>|
+	    async move {
+                println!("CREATE USER PASSWORD");
+		if r.new_password1 != r.new_password2 {
+		    println!("New passwords do not match");
+                    Err(reject::custom(Unauthorized::Error("MISMATCHED PASSWORDS")))
+		} else {
+		    let mut user_db = user_db.lock().await;
+		    if let Ok(()) = user_db.get_mut().insert(&r.user,&r.new_password2) {
+			user_db.flush();
+			Ok("USER CREATED")
+		    } else {
+			println!("Error updating password");
+			Err(reject::custom(Unauthorized::Error("INTERNAL ERROR")))
+		    }
+		}
+	    });
 
     #[derive(Debug,Serialize,Deserialize)]
     struct ChangePasswordRequest {
@@ -397,7 +460,7 @@ async fn main() {
 		    let outcome = user_db.get().verify(&r.user,&r.current_password);
 		    println!("Password verification: {}",outcome);
 		    if outcome {
-			if let Ok(()) = user_db.get_mut().update(&r.user,&r.new_password2) {
+			if let Ok(()) = user_db.get_mut().insert(&r.user,&r.new_password2) {
 			    user_db.flush();
 			    Ok("YUPPI")
 			} else {
@@ -419,6 +482,14 @@ async fn main() {
 	warp::post()
 	.and(authenticate.or(change_password));
 
+    let routes_get_admin =
+	warp::get()
+	.and(create);
+
+    let routes_post_admin =
+	warp::post()
+	.and(create_user);
+
     let routes =
         verify
         .or(
@@ -426,6 +497,10 @@ async fn main() {
                 .and(
                     routes_get
                         .or(routes_post)))
+	.or(
+	    warp::path("admin")
+		.and(routes_get_admin
+		     .or(routes_post_admin)))
         .recover(handle_rejection);
 
     warp::serve(routes)
