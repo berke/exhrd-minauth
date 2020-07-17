@@ -1,7 +1,11 @@
 use std::sync::Arc;
+use std::error::Error;
 use tokio::sync::Mutex;
 use std::convert::Infallible;
 use std::collections::HashMap;
+use std::path::{Path,PathBuf};
+use std::fs::File;
+use std::io::{BufReader,BufWriter};
 use serde::{Deserialize, Serialize};
 use warp::{reject,Filter,Rejection,Reply};
 use warp::http::{header,Uri,StatusCode,Response};
@@ -12,6 +16,57 @@ pub struct UserDB {
     users:HashMap<String,AuthInfo>
 }
 
+pub struct Manager<T> where T:Updateable {
+    dirty:bool,
+    path:PathBuf,
+    current:T
+}
+
+impl<T> Manager<T> where T:Updateable {
+    pub fn new(old_path:&Path)->Self {
+	let path = PathBuf::from(old_path);
+	match T::load(old_path) {
+	    Ok(current) => Self{ dirty:false,
+				 path,
+				 current },
+	    Err(_) => Self{ dirty:true,
+			    path,
+			    current:T::new()  }
+	}
+    }
+
+    pub fn flush(&mut self) {
+	if self.dirty {
+	    match self.current.atomic_replace(&self.path) {
+		Ok(()) => self.dirty = false,
+		Err(_) => ()
+	    }
+	}
+    }
+
+    pub fn get(&self)->&T {
+	&self.current
+    }
+
+    pub fn get_mut(&mut self)->&mut T {
+	self.dirty = true;
+	&mut self.current
+    }
+}
+
+pub trait Updateable where Self:Sized {
+    fn new()->Self;
+    fn load(path:&Path)->Result<Self,Box<dyn Error>>;
+    fn save(&self,path:&Path)->Result<(),Box<dyn Error>>;
+    fn atomic_replace(&self,path:&Path)->Result<(),Box<dyn Error>> {
+	let id = random_id();
+	let tmp_path = path.with_extension(&id);
+	self.save(&tmp_path)?;
+	std::fs::rename(tmp_path,path)?;
+	Ok(())
+    }
+}
+
 fn random_id()->String {
     // XXX
     let mut rng = rand::thread_rng();
@@ -19,10 +74,33 @@ fn random_id()->String {
     format!("{:016X}",x)
 }
 
-impl UserDB {
-    pub fn new()->Self {
+impl Updateable for UserDB {
+    fn new()->Self {
         Self{ users:HashMap::new() }
     }
+
+    fn load(path:&Path)->Result<Self,Box<dyn Error>> {
+	let fd = File::open(path)?;
+	let buf = BufReader::new(fd);
+	Ok(ron::de::from_reader(buf)?)
+    }
+
+    fn save(&self,path:&Path)->Result<(),Box<dyn Error>> {
+	let fd = File::create(path)?;
+	let buf = BufWriter::new(fd);
+	Ok(ron::ser::to_writer(buf,&self)?)
+    }
+}
+
+impl UserDB {
+
+    // pub fn atomic_replace(&self,path:&Path)->Result<(),Box<dyn Error>> {
+    // 	let id = random_id();
+    // 	let tmp_path = path.with_extension(&id);
+    // 	self.save(&tmp_path)?;
+    // 	std::fs::rename(tmp_path,path)?;
+    // 	Ok(())
+    // }
 
     pub fn verify(&self,user:&str,pw:&str)->bool {
         if let Some(AuthInfo{ hash }) = self.users.get(user) {
@@ -59,15 +137,20 @@ enum Unauthorized {
 
 impl reject::Reject for Unauthorized { }
 
-fn login_html(uri:&str)->String {
-    format!(r#"<?xml version="1.0"?>
+const HTML_HEADER : &'static str =
+    r#"<?xml version="1.0"?>
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">
 <head>
 <title>E×H R&amp;D</title>
 <meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>
 </head>
-<body>
+<body>"#;
+
+const HTML_FOOTER : &'static str = r#"</body></html>"#;
+
+fn login_html(uri:&str)->String {
+    format!(r#"{}
 <h1>Authentication required</h1>
 <p>
 <form action="/signin/authenticate" method="post">
@@ -79,22 +162,14 @@ fn login_html(uri:&str)->String {
 </ul>
 <p>
 <a href="/signin/change">Change your password</a>
-</form>
-</body>
-</html>
-"#,
-	    uri) // ENCODE
+</form>{}"#,
+	    HTML_HEADER,
+	    uri,
+	    HTML_FOOTER) // ENCODE
 }
 
 fn change_html()->String {
-    r#"<?xml version="1.0"?>
-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
-<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">
-<head>
-<title>E×H R&amp;D</title>
-<meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>
-</head>
-<body>
+    format!(r#"{}
 <h1>Change password</h1>
 <p>
 <form action="/signin/change_password" method="post">
@@ -105,10 +180,10 @@ fn change_html()->String {
   <li><label for="new_password2">Repeat new password</label> <input type="password" name="new_password2">
   <li><input type="submit" value="Send">
 </ul>
-</form>
-</body>
-</html>
-"#.to_string()
+</form>{}"#,
+	    HTML_HEADER,
+	    HTML_FOOTER)
+	.to_string()
 }
 
 pub struct Sessions {
@@ -141,8 +216,10 @@ impl Sessions {
 
 #[tokio::main]
 async fn main() {
-    let mut user_db = UserDB::new();
-    user_db.insert_hash("root","$argon2i$v=19$m=16,t=2,p=1$UnNraTlUZGlFSldtd0RNcw$scsOFk+DK+fdWGkvnxr3Ng");
+    let user_db_path = Path::new("user.db");
+    let user_db : Manager<UserDB> = Manager::new(&user_db_path);
+    // user_db.get_mut().insert_hash("root","$argon2i$v=19$m=16,t=2,p=1$UnNraTlUZGlFSldtd0RNcw$scsOFk+DK+fdWGkvnxr3Ng");
+    // user_db.flush();
     let user_db = Arc::new(Mutex::new(user_db));
     let user_db = warp::any().map(move || Arc::clone(&user_db));
 
@@ -161,7 +238,7 @@ async fn main() {
                   original_uri:String,
                   token:Option<String>,
 		  auth:Option<String>,
-		  user_db:Arc<Mutex<UserDB>>,
+		  user_db:Arc<Mutex<Manager<UserDB>>>,
 		  sessions:Arc<Mutex<Sessions>>|
              async move {
                  println!("Got VERIFY request for {}",original_uri);
@@ -204,7 +281,7 @@ async fn main() {
 						     let password = comps[1];
 						     println!("User: {}, password: {}",user,password);
 						     let user_db = user_db.lock().await;
-						     if user_db.verify(user,password) {
+						     if user_db.get().verify(user,password) {
 							 Ok("HELLO")
 						     } else {
 							 Err(reject::custom(Unauthorized::Failed))
@@ -263,12 +340,12 @@ async fn main() {
         .and(sessions.clone())
         .and_then(
             |r:AuthenticateRequest,
-            user_db:Arc<Mutex<UserDB>>,
+            user_db:Arc<Mutex<Manager<UserDB>>>,
             sessions:Arc<Mutex<Sessions>>|
             async move {
                 println!("AUTHENTICATE user={} password={}",r.user,r.password);
                 let user_db = user_db.lock().await;
-                let outcome = user_db.verify(&r.user,&r.password);
+                let outcome = user_db.get().verify(&r.user,&r.password);
                 if outcome {
                     let mut sessions = sessions.lock().await;
                     let sid = sessions.open(&r.user);
@@ -308,7 +385,7 @@ async fn main() {
         .and(sessions.clone())
         .and_then(
             |r:ChangePasswordRequest,
-	    user_db:Arc<Mutex<UserDB>>,
+	    user_db:Arc<Mutex<Manager<UserDB>>>,
 	    _sessions:Arc<Mutex<Sessions>>|
 	    async move {
                 println!("CHANGE PASSWORD");
@@ -317,10 +394,11 @@ async fn main() {
                     Err(reject::custom(Unauthorized::Error("MISMATCHED PASSWORDS")))
 		} else {
 		    let mut user_db = user_db.lock().await;
-		    let outcome = user_db.verify(&r.user,&r.current_password);
+		    let outcome = user_db.get().verify(&r.user,&r.current_password);
 		    println!("Password verification: {}",outcome);
 		    if outcome {
-			if let Ok(()) = user_db.update(&r.user,&r.new_password2) {
+			if let Ok(()) = user_db.get_mut().update(&r.user,&r.new_password2) {
+			    user_db.flush();
 			    Ok("YUPPI")
 			} else {
 			    println!("Error updating password");

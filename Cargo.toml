@@ -15,3 +15,4 @@ tokio = { version = "0.2", features = ["macros"] }
 rust-argon2 = "0.8"
 rand = "0.7"
 base64 = { version = "^0.12" }
+ron = { version = "^0.6" }
