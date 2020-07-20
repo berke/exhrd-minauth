@@ -128,6 +128,52 @@ impl UserDB {
 }
 
 #[derive(Debug,Serialize,Deserialize)]
+pub struct AuthPolicy {
+    groups:HashMap<String,String>,
+    allowed:HashMap<String,Vec<String>>
+}
+
+impl AuthPolicy {
+    pub fn load(path:&Path)->Result<Self,Box<dyn Error>> {
+	let fd = File::open(path)?;
+	let buf = BufReader::new(fd);
+	Ok(ron::de::from_reader(buf)?)
+    }
+
+    pub fn check(&self,user:&str,uri:&str)->bool {
+	println!("Check user={} uri={}",user,uri);
+	if let Ok(uri) = uri.parse::<Uri>() {
+	    if let Some(group) = self.groups.get(user) {
+		println!("User in group {}",group);
+		if let Some(alw) = self.allowed.get(group) {
+		    let p = uri.path();
+		    println!("Path is {}",p);
+		    for v in alw.iter() {
+			if p.starts_with(v) {
+			    println!("Found prefix {}",v);
+			    return true;
+	 		} else {
+			    println!("String {} not a prefix of path",v);
+			}
+		    }
+		    println!("No matching prefix");
+		    false
+		} else {
+		    println!("No access list found for group");
+		    false
+		}
+	    } else {
+		println!("Could not find group");
+		false
+	    }
+	} else {
+	    println!("Bad URI");
+	    false
+	}
+    }
+}
+
+#[derive(Debug,Serialize,Deserialize)]
 struct AuthInfo {
     hash:String
 }
@@ -136,6 +182,7 @@ struct AuthInfo {
 enum Unauthorized {
     Login,
     Failed,
+    ForbiddenByPolicy,
     Error(&'static str)
 }
 
@@ -274,6 +321,8 @@ fn auth_response(user:String)->Response<String> {
 #[tokio::main]
 async fn main() {
     let user_db_path = Path::new("user.db");
+    let policy_path = Path::new("policy.ron");
+
     let user_db : Manager<UserDB> = Manager::new(&user_db_path);
     let user_db = Arc::new(Mutex::new(user_db));
     let user_db = warp::any().map(move || Arc::clone(&user_db));
@@ -282,6 +331,9 @@ async fn main() {
     let sessions = Arc::new(Mutex::new(sessions));
     let sessions = warp::any().map(move || Arc::clone(&sessions));
 
+    let policy = Arc::new(AuthPolicy::load(policy_path).expect("Cannot load policy"));
+    let policy = warp::any().map(move || Arc::clone(&policy));
+
     let verify =
         warp::path!("verify")
         .and(warp::header("X-Original-URI"))
@@ -289,18 +341,24 @@ async fn main() {
         .and(warp::header::optional("Authorization"))
         .and(user_db.clone())
         .and(sessions.clone())
+        .and(policy)
         .and_then(|
                   original_uri:String,
                   token:Option<String>,
 		  auth:Option<String>,
 		  user_db:Arc<Mutex<Manager<UserDB>>>,
-		  sessions:Arc<Mutex<Sessions>>|
+		  sessions:Arc<Mutex<Sessions>>,
+		  policy:Arc<AuthPolicy>|
              async move {
                  println!("Got VERIFY request for {}",original_uri);
                  let mut sessions = sessions.lock().await;
 		 if let Some(t) = token {
 		     if let Some(s) = sessions.verify(&t) {
-                         Ok(auth_response(s.user.clone()))
+			 if policy.check(&s.user,&original_uri) {
+			     Ok(auth_response(s.user.clone()))
+			 } else {
+			     Err(reject::custom(Unauthorized::ForbiddenByPolicy))
+			 }
 		     } else {
 			 Err(reject::custom(Unauthorized::Failed))
 		     }
@@ -337,6 +395,7 @@ async fn main() {
 						     println!("User: {}, password: {}",user,password);
 						     let user_db = user_db.lock().await;
 						     if user_db.get().verify(user,password) {
+
 							 //Ok("HELLO")
                                                          Ok(auth_response(user.to_string()))
 						     } else {
@@ -559,6 +618,12 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
 	   .header("content-type","text/plain; charset=utf-8")
 	   .status(StatusCode::UNAUTHORIZED)
 	   .body("AUTHORIZATION FAILURE".to_string())
+	   .unwrap())
+    } else if let Some(Unauthorized::ForbiddenByPolicy) = err.find() {
+	Ok(warp::http::Response::builder()
+	   .header("content-type","text/plain; charset=utf-8")
+	   .status(StatusCode::FORBIDDEN)
+	   .body("FORBIDDEN BY POLICY".to_string())
 	   .unwrap())
     } else if let Some(Unauthorized::Error(msg)) = err.find() {
 	Ok(warp::http::Response::builder()
