@@ -1,6 +1,6 @@
 [package]
 name = "exhrd-minauth"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Berke Durak <bd@exhrd.fr>"]
 edition = "2018"
 

@@ -392,7 +392,7 @@ async fn main() {
 						 } else {
 						     let user = comps[0];
 						     let password = comps[1];
-						     println!("User: {}, password: {}",user,password);
+						     // println!("User: {}, password: {}",user,password);
 						     let user_db = user_db.lock().await;
 						     if user_db.get().verify(user,password) {
 
@@ -466,7 +466,7 @@ async fn main() {
             user_db:Arc<Mutex<Manager<UserDB>>>,
             sessions:Arc<Mutex<Sessions>>|
             async move {
-                println!("AUTHENTICATE user={} password={}",r.user,r.password);
+                //println!("AUTHENTICATE user={} password={}",r.user,r.password);
                 let user_db = user_db.lock().await;
                 let outcome = user_db.get().verify(&r.user,&r.password);
                 if outcome {
