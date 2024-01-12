@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use warp::{reject,Filter,Rejection,Reply};
 use warp::http::{header,Uri,StatusCode,Response};
 use rand::Rng;
+use pico_args::Arguments;
 
 #[derive(Debug,Serialize,Deserialize)]
 pub struct UserDB {
@@ -320,6 +321,10 @@ fn auth_response(user:String)->Response<String> {
 
 #[tokio::main]
 async fn main() {
+    let mut args = Arguments::from_env();
+
+    let port : u16 = args.opt_value_from_str("--port").unwrap().unwrap_or(3030);
+    
     let user_db_path = Path::new("user.db");
     let policy_path = Path::new("policy.ron");
 
@@ -597,7 +602,7 @@ async fn main() {
         .recover(handle_rejection);
 
     warp::serve(routes)
-        .run(([127, 0, 0, 1], 3030))
+        .run(([127, 0, 0, 1], port))
         .await;
 }
 
