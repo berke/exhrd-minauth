@@ -12,6 +12,7 @@ use warp::{reject,Filter,Rejection,Reply};
 use warp::http::{header,Uri,StatusCode,Response};
 use rand::Rng;
 use pico_args::Arguments;
+use base64::prelude::*;
 
 #[derive(Debug,Serialize,Deserialize)]
 pub struct UserDB {
@@ -383,7 +384,7 @@ async fn main() {
 				 println!("Scheme {}",scheme);
 				 if scheme == "Basic" {
 				     let u = s[1];
-				     match base64::decode(u) {
+				     match BASE64_STANDARD.decode(u) {
 					 Err(e) => {
 					     println!("Error decoding base64: {:?}",e);
 					     Err(reject::custom(Unauthorized::Error("BASE64 DECODING")))
@@ -549,7 +550,8 @@ async fn main() {
 	    user_db:Arc<Mutex<Manager<UserDB>>>,
 	    _sessions:Arc<Mutex<Sessions>>|
 	    async move {
-                println!("CHANGE PASSWORD");
+                // println!("CHANGE PASSWORD for {:?} {:?}",
+		// 	 user,current_password);
 		if r.new_password1 != r.new_password2 {
 		    println!("New passwords do not match");
                     Err(reject::custom(Unauthorized::Error("MISMATCHED PASSWORDS")))
